@@ -95,7 +95,7 @@ pub fn show_preferences(app: &Rc<App>) {
 
     let analyzer_enabled = switch_row(
         "Show Spectrum Analyzer",
-        Some("Live audio visualization in the player bar"),
+        Some("Live audio visualization in the player bar (restarts the current stream)"),
         p.analyzer_enabled,
     );
     let analyzer_model = gtk::StringList::new(&AnalyzerType::ALL.map(|a| a.label()));
@@ -116,7 +116,6 @@ pub fn show_preferences(app: &Rc<App>) {
         let enabled = row.is_active();
         me.prefs.borrow_mut().analyzer_enabled = enabled;
         me.w.analyzer.set_visible(enabled);
-        me.player.set_spectrum_enabled(enabled);
         style_row.set_sensitive(enabled);
         if enabled {
             me.analyzer.borrow_mut().reset();
@@ -125,6 +124,9 @@ pub fn show_preferences(app: &Rc<App>) {
             me.stop_decay();
         }
         me.save();
+        // `playbin` ignores audio-filter changes while playing, so rebuild
+        // the pipeline to actually add/remove the spectrum element.
+        me.restart_current();
     });
     stations.add(&analyzer_enabled);
     let me = app.clone();

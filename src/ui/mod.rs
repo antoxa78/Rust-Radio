@@ -16,7 +16,7 @@ use crate::model::{
 use crate::mpris::{Mpris, MprisCommand};
 use crate::net_safety::{self, HostCheck};
 use crate::persistence::{self, SavedData};
-use crate::player::{PlayOptions, Player, PlayerEvent};
+use crate::player::{sanitize_volume, PlayOptions, Player, PlayerEvent};
 use crate::station_cache;
 use adw::prelude::*;
 use analyzer::Analyzer;
@@ -24,6 +24,7 @@ use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::Duration;
 use widgets::Widgets;
 
@@ -38,6 +39,37 @@ const MAX_RECONNECTS: u32 = 2;
 const AUTO_UPDATE_SECS: u32 = 6 * 60 * 60;
 const MAX_BACKUP_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_PLAYLIST_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum FailureAction {
+    Reconnect,
+    Skip,
+    GiveUp,
+}
+
+/// Decide how to react to a playback failure. A station that has produced
+/// audio — or that already used one reconnect attempt, which proves it had
+/// played — gets its full reconnect budget. A station that never played is
+/// skipped, up to `MAX_AUTO_SKIPS` in a row.
+fn failure_action(
+    started_current: bool,
+    reconnects: u32,
+    auto_skips: u32,
+    queue_pos: usize,
+    queue_len: usize,
+) -> FailureAction {
+    let played_before = started_current || reconnects > 0;
+    if played_before && reconnects < MAX_RECONNECTS {
+        FailureAction::Reconnect
+    } else if !played_before
+        && auto_skips < MAX_AUTO_SKIPS
+        && queue_pos.saturating_add(1) < queue_len
+    {
+        FailureAction::Skip
+    } else {
+        FailureAction::GiveUp
+    }
+}
 
 pub struct Prefs {
     pub prefer_high_bitrate: bool,
@@ -131,6 +163,8 @@ pub struct App {
     play_gen: Cell<u64>,
     nav_abort: RefCell<Option<tokio::task::AbortHandle>>,
     decay_timer: RefCell<Option<glib::SourceId>>,
+    /// Last observed unmaximized window size, so saving does not reset it.
+    last_size: Cell<(i32, i32)>,
 }
 
 pub fn build(app: &adw::Application) {
@@ -147,9 +181,10 @@ pub fn build(app: &adw::Application) {
         audio_sink: saved.audio_sink.clone(),
         disable_video_streams: saved.disable_video_streams,
         disable_audio_buffer: saved.disable_audio_buffer,
-        volume: saved.volume.clamp(0.0, 1.0),
+        volume: sanitize_volume(saved.volume),
         bitrate: BitrateFilter::parse(&saved.active_bitrate),
     };
+    let saved_size = (saved.window_width, saved.window_height);
     let w = Widgets::build(
         app,
         saved.window_width,
@@ -199,6 +234,7 @@ pub fn build(app: &adw::Application) {
         play_gen: Cell::new(0),
         nav_abort: RefCell::new(None),
         decay_timer: RefCell::new(None),
+        last_size: Cell::new(saved_size),
     });
     app_rc.init(app);
 }
@@ -241,6 +277,38 @@ fn unix_time_local_string(secs: u64) -> String {
         .and_then(|time| time.format("%Y-%m-%d %H:%M:%S").ok())
         .map(|s| s.to_string())
         .unwrap_or_else(|| "Unknown".to_string())
+}
+
+/// URI of the app's own icon, used by desktop media controls when a station
+/// has no favicon of its own.
+fn app_icon_uri() -> Option<String> {
+    static URI: OnceLock<String> = OnceLock::new();
+    if let Some(uri) = URI.get() {
+        return Some(uri.clone());
+    }
+    let themed = gtk::gdk::Display::default().and_then(|display| {
+        let theme = gtk::IconTheme::for_display(&display);
+        theme
+            .lookup_icon(
+                "rust-radio",
+                &[],
+                256,
+                1,
+                gtk::TextDirection::None,
+                gtk::IconLookupFlags::empty(),
+            )
+            .file()
+            .map(|file| file.uri().to_string())
+    });
+    let uri = themed.or_else(|| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon-256.png");
+        path.exists()
+            .then(|| glib::filename_to_uri(path, None).ok())
+            .flatten()
+            .map(|uri| uri.to_string())
+    })?;
+    let _ = URI.set(uri.clone());
+    Some(uri)
 }
 
 fn station_subtitle(station: &Station) -> String {
@@ -305,7 +373,18 @@ impl App {
     fn snapshot(&self) -> SavedData {
         let st = self.st.borrow();
         let p = self.prefs.borrow();
-        let (width, height) = self.w.window.default_size();
+        // `default_size()` keeps returning the size the window was built
+        // with, so track the real allocation instead. While maximized, keep
+        // the last known unmaximized size.
+        let (mut width, mut height) = self.last_size.get();
+        if !self.w.window.is_maximized() {
+            let (w, h) = (self.w.window.width(), self.w.window.height());
+            if w > 0 && h > 0 {
+                width = w;
+                height = h;
+                self.last_size.set((w, h));
+            }
+        }
         SavedData {
             favorites: st.favorites.clone(),
             custom_tags: p.custom_tags.clone(),
@@ -1396,7 +1475,10 @@ impl App {
             if added > 0 {
                 me.save();
             }
-            me.navigate(View::Playlists, me.st.borrow().view != View::Playlists);
+            // The temporary borrow must end before `navigate` mutably
+            // borrows the same state.
+            let push_history = me.st.borrow().view != View::Playlists;
+            me.navigate(View::Playlists, push_history);
         });
     }
 
@@ -1577,7 +1659,7 @@ impl App {
     }
 
     fn set_volume(self: &Rc<Self>, volume: f64, from_mpris: bool) {
-        let volume = volume.clamp(0.0, 1.0);
+        let volume = sanitize_volume(volume);
         self.prefs.borrow_mut().volume = volume;
         self.player.set_volume(volume);
         if from_mpris && (self.w.volume_scale.value() - volume).abs() > f64::EPSILON {
@@ -1660,6 +1742,22 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Restart the current stream so changed player options (e.g. the
+    /// spectrum analyzer) take effect. `playbin` only applies `audio-filter`
+    /// changes while it is not playing, so a rebuild is required. No-op when
+    /// nothing is playing.
+    pub fn restart_current(self: &Rc<Self>) {
+        let station = {
+            let st = self.st.borrow();
+            matches!(st.status, PlayStatus::Playing | PlayStatus::Connecting)
+                .then(|| st.current.clone())
+                .flatten()
+        };
+        if let Some(station) = station {
+            self.start(station);
+        }
     }
 
     fn begin_playback(self: &Rc<Self>, station: &Station) {
@@ -1766,19 +1864,28 @@ impl App {
                 .as_ref()
                 .map(|s| s.name.trim().to_string())
                 .unwrap_or_default();
-            if st.started_current && st.reconnects < MAX_RECONNECTS {
-                st.reconnects += 1;
-                Next::Reconnect
-            } else if !st.started_current
-                && st.auto_skips < MAX_AUTO_SKIPS
-                && st.queue_pos + 1 < st.queue.len()
-            {
-                st.auto_skips += 1;
-                st.queue_pos += 1;
-                Next::Skip(name)
-            } else {
-                st.status = PlayStatus::Stopped;
-                Next::GiveUp
+            match failure_action(
+                st.started_current,
+                st.reconnects,
+                st.auto_skips,
+                st.queue_pos,
+                st.queue.len(),
+            ) {
+                FailureAction::Reconnect => {
+                    st.reconnects += 1;
+                    Next::Reconnect
+                }
+                FailureAction::Skip => {
+                    st.auto_skips += 1;
+                    st.queue_pos += 1;
+                    // The next station starts with a fresh reconnect budget.
+                    st.reconnects = 0;
+                    Next::Skip(name)
+                }
+                FailureAction::GiveUp => {
+                    st.status = PlayStatus::Stopped;
+                    Next::GiveUp
+                }
             }
         };
         match decision {
@@ -1905,16 +2012,26 @@ impl App {
             PlayStatus::Stopped => "Stopped",
         };
         let station = st.current.as_ref().map(|s| s.name.trim().to_string());
+        let favicon = st
+            .current
+            .as_ref()
+            .and_then(|s| s.favicon_url().map(str::to_string));
         let title = st.meta.title.clone();
         let can_next = st.queue_pos + 1 < st.queue.len();
         let can_previous = !st.queue.is_empty() && st.queue_pos > 0;
         let can_play = st.current.is_some() || !st.displayed.is_empty();
         let track = st.track_number;
         drop(st);
+        let art_url = if station.is_some() {
+            favicon.or_else(app_icon_uri)
+        } else {
+            None
+        };
         mpris.update(|s| {
             s.status = status;
             s.station = station;
             s.title = title;
+            s.art_url = art_url;
             s.can_next = can_next;
             s.can_previous = can_previous;
             s.can_play = can_play;
@@ -1982,4 +2099,37 @@ fn read_limited(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, Strin
         ));
     }
     std::fs::read(path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_reconnects_are_retried_before_skipping() {
+        // A reconnect attempt that fails before audio starts must stay on
+        // the same station instead of being treated as a dead one.
+        assert_eq!(failure_action(false, 1, 0, 0, 10), FailureAction::Reconnect);
+        // Once the reconnect budget is used up, give up (do not skip).
+        assert_eq!(
+            failure_action(false, MAX_RECONNECTS, 0, 0, 10),
+            FailureAction::GiveUp
+        );
+        // A station that played and still has budget reconnects.
+        assert_eq!(failure_action(true, 0, 0, 0, 10), FailureAction::Reconnect);
+        assert_eq!(
+            failure_action(true, MAX_RECONNECTS, 0, 0, 10),
+            FailureAction::GiveUp
+        );
+    }
+
+    #[test]
+    fn never_played_stations_are_skipped() {
+        assert_eq!(failure_action(false, 0, 0, 0, 10), FailureAction::Skip);
+        assert_eq!(failure_action(false, 0, 0, 9, 10), FailureAction::GiveUp);
+        assert_eq!(
+            failure_action(false, 0, MAX_AUTO_SKIPS, 0, 10),
+            FailureAction::GiveUp
+        );
+    }
 }

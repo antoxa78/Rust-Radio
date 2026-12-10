@@ -8,6 +8,8 @@ use gtk::glib::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::player::sanitize_volume;
+
 const BUS_NAME: &str = "org.mpris.MediaPlayer2.rustradio";
 const OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 const ROOT_IFACE: &str = "org.mpris.MediaPlayer2";
@@ -75,6 +77,8 @@ pub struct MprisState {
     pub status: &'static str,
     pub station: Option<String>,
     pub title: Option<String>,
+    /// Station logo (or the app icon) for desktop media controls.
+    pub art_url: Option<String>,
     pub volume: f64,
     pub can_next: bool,
     pub can_previous: bool,
@@ -88,6 +92,7 @@ impl Default for MprisState {
             status: "Stopped",
             station: None,
             title: None,
+            art_url: None,
             volume: 1.0,
             can_next: false,
             can_previous: false,
@@ -180,7 +185,7 @@ impl Mpris {
                     if property == "Volume" {
                         if let (Some(volume), Some(mpris)) = (value.get::<f64>(), for_set.upgrade())
                         {
-                            (mpris.on_volume)(volume.clamp(0.0, 1.0));
+                            (mpris.on_volume)(sanitize_volume(volume));
                         }
                     }
                     true
@@ -195,6 +200,9 @@ impl Mpris {
         let track_path = format!("/io/github/antoxa78/RustRadio/track/{}", state.track_number);
         if let Ok(path) = glib::variant::ObjectPath::try_from(track_path) {
             dict.insert_value("mpris:trackid", &path.to_variant());
+        }
+        if let Some(art_url) = &state.art_url {
+            dict.insert_value("mpris:artUrl", &art_url.to_variant());
         }
         if let Some(station) = &state.station {
             let title = state.title.clone().unwrap_or_else(|| station.clone());
@@ -249,6 +257,7 @@ impl Mpris {
         }
         if new.station != old.station
             || new.title != old.title
+            || new.art_url != old.art_url
             || new.track_number != old.track_number
         {
             changed.push(("Metadata", Self::metadata(&new)));
@@ -281,5 +290,25 @@ impl Mpris {
             "PropertiesChanged",
             Some(&params),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_includes_station_art() {
+        let state = MprisState {
+            station: Some("Radio".into()),
+            art_url: Some("https://example.com/logo.png".into()),
+            ..Default::default()
+        };
+        let metadata = Mpris::metadata(&state);
+        let dict = glib::VariantDict::new(Some(&metadata));
+        let art = dict
+            .lookup_value("mpris:artUrl", None)
+            .and_then(|value| value.get::<String>());
+        assert_eq!(art.as_deref(), Some("https://example.com/logo.png"));
     }
 }

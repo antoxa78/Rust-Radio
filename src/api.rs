@@ -204,12 +204,17 @@ pub async fn get_json<T: DeserializeOwned>(path: &str) -> Result<T, String> {
             Ok(response) if response.status().is_server_error() => {
                 last_error = format!("{} answered {}", host, response.status());
             }
-            Ok(response) => {
-                if attempt > 0 {
-                    CURRENT_HOST.store(index, Ordering::Relaxed);
+            Ok(response) => match read_json_limited(response).await {
+                Ok(value) => {
+                    if attempt > 0 {
+                        CURRENT_HOST.store(index, Ordering::Relaxed);
+                    }
+                    return Ok(value);
                 }
-                return read_json_limited(response).await;
-            }
+                // A mirror that answers with broken JSON or an HTTP error is
+                // just as failed as one that refuses the connection.
+                Err(err) => last_error = format!("{}: {}", host, err),
+            },
             Err(err) => {
                 last_error = if err.is_timeout() {
                     format!("{} timed out", host)
@@ -224,17 +229,27 @@ pub async fn get_json<T: DeserializeOwned>(path: &str) -> Result<T, String> {
     Err(last_error)
 }
 
+fn append_limited(buffer: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), String> {
+    if buffer.len().saturating_add(chunk.len()) > limit {
+        return Err("response is too large".to_string());
+    }
+    buffer.extend_from_slice(chunk);
+    Ok(())
+}
+
 async fn read_json_limited<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, String> {
-    let response = response.error_for_status().map_err(|err| err.to_string())?;
+    let mut response = response.error_for_status().map_err(|err| err.to_string())?;
     if response
         .content_length()
         .is_some_and(|length| length > MAX_API_RESPONSE_BYTES as u64)
     {
         return Err("response is too large".to_string());
     }
-    let body = response.bytes().await.map_err(|err| err.to_string())?;
-    if body.len() > MAX_API_RESPONSE_BYTES {
-        return Err("response is too large".to_string());
+    // Read in chunks so a missing or lying `Content-Length` cannot force a
+    // body of unbounded size into memory before the limit is checked.
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+        append_limited(&mut body, &chunk, MAX_API_RESPONSE_BYTES)?;
     }
     serde_json::from_slice(&body).map_err(|err| format!("invalid response: {}", err))
 }
@@ -528,5 +543,16 @@ mod tests {
         assert_eq!(ids, ["b", "a", "d"]);
         let same = apply_bitrate_query_locally("/json/stations/search?name=x", stations.clone());
         assert_eq!(same, stations);
+    }
+
+    #[test]
+    fn streamed_bodies_stop_at_the_size_limit() {
+        let mut body = Vec::new();
+        assert!(append_limited(&mut body, b"abc", 4).is_ok());
+        assert!(append_limited(&mut body, b"de", 4).is_err());
+        assert_eq!(body, b"abc");
+        assert!(append_limited(&mut body, b"d", 4).is_ok());
+        assert_eq!(body, b"abcd");
+        assert!(append_limited(&mut body, b"", 4).is_ok());
     }
 }

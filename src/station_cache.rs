@@ -35,7 +35,8 @@ const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Bump when the on-disk format changes; older files are then ignored.
 /// 2: bitrates normalized to kbps and re-sorted (older lists may be misordered).
 /// 3: queries switched to `hidebroken`/`codec` and stations carry `codec`.
-const FORMAT_VERSION: u32 = 3;
+/// 4: stations carry an optional `favicon` for desktop media artwork.
+const FORMAT_VERSION: u32 = 4;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CacheEntry {
@@ -305,6 +306,7 @@ mod tests {
             stationuuid: uuid.to_string(),
             name: format!("Station {}", uuid),
             url_resolved: format!("https://radio.example/{}", uuid),
+            favicon: String::new(),
             tags: "rock".to_string(),
             country: "Nowhere".to_string(),
             countrycode: "NW".to_string(),
@@ -357,6 +359,23 @@ mod tests {
         old.fetched_at = now() - MAX_AGE_SECS - 10;
         write_to(&dir, &old).unwrap();
         assert!(read_from(&dir, &old.key).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entries_from_older_formats_are_discarded() {
+        let dir = std::env::temp_dir().join(format!("rr-cache-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let entry = CacheEntry {
+            version: FORMAT_VERSION - 1,
+            key: "/json/stations/search?tag=rock".to_string(),
+            fetched_at: now(),
+            limit: 250,
+            has_more: false,
+            stations: vec![station("a")],
+        };
+        write_to(&dir, &entry).unwrap();
+        assert!(read_from(&dir, &entry.key).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

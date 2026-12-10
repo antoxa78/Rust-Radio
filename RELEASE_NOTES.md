@@ -1,5 +1,28 @@
 # Release Notes
 
+## v1.5.2
+
+### New Features
+- **Station artwork in desktop media controls**: MPRIS now exposes the station's radio-browser favicon (falling back to the app icon), so GNOME/KDE media widgets and `playerctl` show a logo while playing.
+
+### Bug Fixes
+- **Turning the spectrum analyzer on/off during playback now works**: `playbin` does not apply `audio-filter` changes while playing, so toggling the switch rebuilds the stream. The FFT work now really stops when the analyzer is off, and the switch's subtitle notes that the current stream restarts.
+- **Playlist import no longer crashes the app**: a temporary state borrow was still alive when navigation tried to borrow the same state mutably.
+- **Reconnects are retried correctly**: a reconnect attempt that fails before audio starts now keeps using the reconnect budget instead of treating the station as dead. Auto-skipping to another station resets that budget.
+- **Window size is remembered after resizing**: the app previously saved GTK's default window size instead of the actual allocation.
+- **Station logos appear for already-cached lists**: the station-cache format was bumped so entries written before favicon support are refetched.
+- Favicon URLs with uppercase `HTTP://` / `HTTPS://` schemes are accepted.
+
+### Reliability
+- **API responses are read incrementally** and rejected as soon as they exceed 16 MB, even if `Content-Length` is missing or wrong.
+- **Mirror failover now also covers invalid responses**: broken JSON, schema mismatches, oversized bodies and HTTP client errors move on to the next radio-browser mirror instead of failing the request.
+- **Malformed bitrates no longer overflow** during normalization.
+- **MPRIS volume writes are sanitized**, so NaN or out-of-range values cannot poison the player.
+
+### Under the Hood
+- Station-cache format version 4 (adds `favicon`).
+- New regression tests for playback-failure handling, streamed response limits, cache-format invalidation, favicon and bitrate edge cases.
+
 ## v1.5.1
 
 ### New Features

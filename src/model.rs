@@ -7,6 +7,8 @@ pub struct Station {
     pub stationuuid: String,
     pub name: String,
     pub url_resolved: String,
+    #[serde(default)]
+    pub favicon: String,
     pub tags: String,
     pub country: String,
     #[serde(default)]
@@ -26,6 +28,7 @@ impl Station {
             stationuuid: String::new(),
             name,
             url_resolved: url,
+            favicon: String::new(),
             tags: "imported".to_string(),
             country: String::new(),
             countrycode: String::new(),
@@ -49,6 +52,14 @@ impl Station {
             || self.bitrate.is_some_and(|b| b >= 500)
             || self.tags.to_lowercase().contains("flac")
     }
+
+    /// Station logo for desktop media controls, if radio-browser has one.
+    /// Only web URLs are exposed through MPRIS.
+    pub fn favicon_url(&self) -> Option<&str> {
+        let url = self.favicon.trim();
+        let scheme = url.split_once("://")?.0;
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")).then_some(url)
+    }
 }
 
 /// Some radio-browser entries list their bitrate in bit/s (e.g. `192000`)
@@ -58,7 +69,8 @@ const BITRATE_BPS_THRESHOLD: u32 = 10_000;
 
 pub fn normalize_bitrate_kbps(bitrate: u32) -> u32 {
     if bitrate > BITRATE_BPS_THRESHOLD {
-        (bitrate + 500) / 1000
+        // u64 avoids overflowing on malformed values near `u32::MAX`.
+        ((u64::from(bitrate) + 500) / 1000) as u32
     } else {
         bitrate
     }
@@ -247,6 +259,7 @@ mod tests {
             stationuuid: uuid.into(),
             name: uuid.into(),
             url_resolved: format!("https://x.example/{}", uuid),
+            favicon: String::new(),
             tags: String::new(),
             country: String::new(),
             countrycode: String::new(),
@@ -269,6 +282,26 @@ mod tests {
         assert_eq!(rates, [Some(192), Some(320), None, None]);
         assert_eq!(normalize_bitrate_kbps(10_000), 10_000);
         assert_eq!(normalize_bitrate_kbps(127_999), 128);
+        assert_eq!(normalize_bitrate_kbps(u32::MAX), 4_294_967);
+    }
+
+    #[test]
+    fn favicon_only_exposes_web_urls() {
+        let mut station = st("fav", None, "MP3");
+        station.favicon = " https://example.com/logo.png ".into();
+        assert_eq!(station.favicon_url(), Some("https://example.com/logo.png"));
+        station.favicon = "http://example.com/logo.png".into();
+        assert_eq!(station.favicon_url(), Some("http://example.com/logo.png"));
+        station.favicon = "HTTPS://example.com/logo.png".into();
+        assert_eq!(station.favicon_url(), Some("HTTPS://example.com/logo.png"));
+        station.favicon = "HtTp://example.com/logo.png".into();
+        assert_eq!(station.favicon_url(), Some("HtTp://example.com/logo.png"));
+        station.favicon = "file:///etc/passwd".into();
+        assert_eq!(station.favicon_url(), None);
+        station.favicon = "ftp://example.com/logo.png".into();
+        assert_eq!(station.favicon_url(), None);
+        station.favicon = "https:example.com/logo.png".into();
+        assert_eq!(station.favicon_url(), None);
     }
 
     #[test]

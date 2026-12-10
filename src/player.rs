@@ -52,7 +52,6 @@ struct Inner {
     pipeline: Option<gst::Element>,
     bus_guard: Option<gst::bus::BusWatchGuard>,
     safety_timeout: Option<glib::SourceId>,
-    spectrum: Option<gst::Element>,
 }
 
 fn make_spectrum() -> Option<gst::Element> {
@@ -86,7 +85,17 @@ pub fn adaptive_buffer_ns(bitrate_kbps: Option<u32>) -> i64 {
 
 /// Perceptual (cubic) volume, like `GstStreamVolume`'s cubic format.
 pub fn linear_volume(slider: f64) -> f64 {
-    slider.clamp(0.0, 1.0).powi(3)
+    sanitize_volume(slider).powi(3)
+}
+
+/// Clamp a volume to `[0, 1]`, rejecting NaN (which `f64::clamp` lets
+/// through and which would poison the GStreamer pipeline).
+pub fn sanitize_volume(volume: f64) -> f64 {
+    if volume.is_nan() {
+        0.0
+    } else {
+        volume.clamp(0.0, 1.0)
+    }
 }
 
 impl Player {
@@ -120,29 +129,6 @@ impl Player {
         }
         if let Some(pipeline) = inner.pipeline.take() {
             let _ = pipeline.set_state(gst::State::Null);
-        }
-        inner.spectrum = None;
-    }
-
-    /// Attach or detach the `spectrum` element on the live pipeline, so
-    /// turning the visualizer off also stops the FFT work.
-    pub fn set_spectrum_enabled(&self, enabled: bool) {
-        let mut inner = self.inner.borrow_mut();
-        let Some(pipeline) = inner.pipeline.clone() else {
-            return;
-        };
-        match (enabled, inner.spectrum.is_some()) {
-            (true, false) => {
-                if let Some(spectrum) = make_spectrum() {
-                    pipeline.set_property("audio-filter", &spectrum);
-                    inner.spectrum = Some(spectrum);
-                }
-            }
-            (false, true) => {
-                pipeline.set_property("audio-filter", None::<gst::Element>);
-                inner.spectrum = None;
-            }
-            _ => {}
         }
     }
 
@@ -218,9 +204,10 @@ impl Player {
         // Real analyzer data. The element is in gst-plugins-good; if it's
         // missing the analyzer simply stays flat. Skipped entirely when the
         // user has turned the analyzer off.
-        let spectrum = if opts.spectrum { make_spectrum() } else { None };
-        if let Some(spectrum) = &spectrum {
-            pipeline.set_property("audio-filter", spectrum);
+        if opts.spectrum {
+            if let Some(spectrum) = make_spectrum() {
+                pipeline.set_property("audio-filter", &spectrum);
+            }
         }
         pipeline.set_property("volume", linear_volume(opts.volume));
 
@@ -272,7 +259,6 @@ impl Player {
         inner.pipeline = Some(pipeline);
         inner.bus_guard = Some(guard);
         inner.safety_timeout = safety_timeout;
-        inner.spectrum = spectrum;
         Ok(())
     }
 
@@ -385,5 +371,11 @@ mod tests {
         assert_eq!(linear_volume(1.0), 1.0);
         assert!((linear_volume(0.5) - 0.125).abs() < 1e-9);
         assert_eq!(linear_volume(-1.0), 0.0);
+        assert_eq!(linear_volume(f64::NAN), 0.0);
+        assert_eq!(sanitize_volume(f64::NAN), 0.0);
+        assert_eq!(sanitize_volume(f64::INFINITY), 1.0);
+        assert_eq!(sanitize_volume(f64::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_volume(2.0), 1.0);
+        assert_eq!(sanitize_volume(0.5), 0.5);
     }
 }
