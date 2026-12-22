@@ -19,7 +19,7 @@ priority = "optional"
 maintainer-scripts = "debian/"
 assets = [
     ["target/release/rust-radio", "usr/bin/", "755"],
-    ["rust-radio.desktop", "usr/share/applications/", "644"],
+    ["io.github.antoxa78.RustRadio.desktop", "usr/share/applications/", "644"],
     ["assets/icon-48.png", "usr/share/icons/hicolor/48x48/apps/rust-radio.png", "644"],
     ["assets/icon-256.png", "usr/share/icons/hicolor/256x256/apps/rust-radio.png", "644"],
     ["assets/icon-512.png", "usr/share/icons/hicolor/512x512/apps/rust-radio.png", "644"],

@@ -7,3 +7,4 @@ Icon=rust-radio
 Categories=AudioVideo;Audio;Music;Player;
 Terminal=false
 StartupNotify=true
+StartupWMClass=io.github.antoxa78.RustRadio
