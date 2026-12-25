@@ -1,5 +1,20 @@
 # Release Notes
 
+## v1.5.3
+
+### New Features
+- **Bit-perfect ALSA output**: Preferences → Audio can route playback directly to a `hw:` ALSA hardware device using GStreamer's `native-audio` flags, bypassing resampling, software volume and the spectrum analyzer. Streams that the device cannot handle natively fail with an error instead of being converted.
+- New **ALSA Hardware Device** preference (defaults to `hw:0,0`); the normal audio output selector and analyzer are disabled while bit-perfect mode is active.
+- **Detected ALSA playback devices** from `/proc/asound` are shown in a picker in Preferences, so you can choose your speakers/DAC instead of looking up `hw:` names manually. Manual entry is still supported for custom devices.
+
+### Bug Fixes
+- **No more double playback with DLNA bridges/casters**: MPRIS now exposes `xesam:url`, and in bit-perfect mode MPRIS `Volume=0` mutes local ALSA output (by feeding digital silence) without altering the audio samples when unmuted. Media bridges can now silence the PC while casting to a DLNA renderer.
+- **Local bit-perfect output unlocks again** when leaving bit-perfect mode or when the bridge restores the volume.
+
+### Under the Hood
+- `gstreamer1.0-alsa` is now listed as a dependency for bit-perfect output.
+- New tests for ALSA device validation, bit-perfect settings persistence and MPRIS stream URL metadata.
+
 ## v1.5.2
 
 ### New Features

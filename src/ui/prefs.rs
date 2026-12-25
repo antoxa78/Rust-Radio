@@ -98,6 +98,7 @@ pub fn show_preferences(app: &Rc<App>) {
         Some("Live audio visualization in the player bar (restarts the current stream)"),
         p.analyzer_enabled,
     );
+    analyzer_enabled.set_sensitive(!p.bit_perfect);
     let analyzer_model = gtk::StringList::new(&AnalyzerType::ALL.map(|a| a.label()));
     let analyzer = adw::ComboRow::builder()
         .title("Spectrum Analyzer Style")
@@ -108,21 +109,20 @@ pub fn show_preferences(app: &Rc<App>) {
                 .position(|a| *a == p.analyzer_type)
                 .unwrap_or(2) as u32,
         )
-        .sensitive(p.analyzer_enabled)
+        .sensitive(p.analyzer_enabled && !p.bit_perfect)
         .build();
     let me = app.clone();
     let style_row = analyzer.clone();
     analyzer_enabled.connect_active_notify(move |row| {
         let enabled = row.is_active();
         me.prefs.borrow_mut().analyzer_enabled = enabled;
-        me.w.analyzer.set_visible(enabled);
-        style_row.set_sensitive(enabled);
-        if enabled {
+        let active = enabled && !me.prefs.borrow().bit_perfect;
+        style_row.set_sensitive(active);
+        if active {
             me.analyzer.borrow_mut().reset();
             me.w.analyzer.queue_draw();
-        } else {
-            me.stop_decay();
         }
+        me.apply_audio_mode_ui();
         me.save();
         // `playbin` ignores audio-filter changes while playing, so rebuild
         // the pipeline to actually add/remove the spectrum element.
@@ -145,7 +145,11 @@ pub fn show_preferences(app: &Rc<App>) {
     let sink_model = gtk::StringList::new(&SINKS.map(|(label, _)| label));
     let sink = adw::ComboRow::builder()
         .title("Audio Output")
-        .subtitle("Takes effect on the next station play")
+        .subtitle(if p.bit_perfect {
+            "Ignored while bit-perfect output is enabled"
+        } else {
+            "Takes effect on the next station play"
+        })
         .model(&sink_model)
         .selected(
             SINKS
@@ -153,6 +157,7 @@ pub fn show_preferences(app: &Rc<App>) {
                 .position(|(_, id)| *id == p.audio_sink)
                 .unwrap_or(0) as u32,
         )
+        .sensitive(!p.bit_perfect)
         .build();
     let me = app.clone();
     sink.connect_selected_notify(move |row| {
@@ -162,6 +167,144 @@ pub fn show_preferences(app: &Rc<App>) {
         }
     });
     audio.add(&sink);
+
+    let bit_perfect = switch_row(
+        "Bit-perfect ALSA Output",
+        Some(
+            "Direct hardware output with no resampling, software volume or analyzer. \
+             Playback fails if the device cannot accept the stream's native format.",
+        ),
+        p.bit_perfect,
+    );
+    audio.add(&bit_perfect);
+
+    let detected = crate::alsa::playback_devices();
+    let has_detected = !detected.is_empty();
+    let mut alsa_entries: Vec<(String, String)> = detected
+        .into_iter()
+        .map(|device| {
+            let label = device.label();
+            (device.device, label)
+        })
+        .collect();
+    if !p.alsa_device.is_empty() && alsa_entries.iter().all(|(id, _)| *id != p.alsa_device) {
+        alsa_entries.insert(
+            0,
+            (
+                p.alsa_device.clone(),
+                format!("{} — current (not detected)", p.alsa_device),
+            ),
+        );
+    }
+    let labels: Vec<String> = if alsa_entries.is_empty() {
+        vec!["No ALSA playback devices detected".to_string()]
+    } else {
+        alsa_entries
+            .iter()
+            .map(|(_, label)| label.clone())
+            .collect()
+    };
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let device_model = gtk::StringList::new(&label_refs);
+    let device_ids: Rc<Vec<String>> =
+        Rc::new(alsa_entries.iter().map(|(id, _)| id.clone()).collect());
+    let selected_device = alsa_entries
+        .iter()
+        .position(|(id, _)| *id == p.alsa_device)
+        .unwrap_or(0) as u32;
+    let device_picker = adw::ComboRow::builder()
+        .title("Detected ALSA Playback Devices")
+        .subtitle(if has_detected {
+            "Hardware outputs found in /proc/asound; reopen Preferences to refresh"
+        } else {
+            "No playback devices detected — enter a device manually below"
+        })
+        .model(&device_model)
+        .selected(selected_device)
+        .sensitive(p.bit_perfect && has_detected)
+        .build();
+    audio.add(&device_picker);
+
+    let alsa_device = adw::EntryRow::builder()
+        .title("ALSA Hardware Device")
+        .text(p.alsa_device.as_str())
+        .show_apply_button(true)
+        .sensitive(p.bit_perfect)
+        .build();
+    alsa_device.set_tooltip_text(Some(
+        "Direct hardware device, e.g. hw:CARD=PCH,DEV=0. Pick a detected device above \
+         or enter one from `aplay -l`.",
+    ));
+    audio.add(&alsa_device);
+
+    let me = app.clone();
+    let picker_entry = alsa_device.clone();
+    let picker_ids = device_ids.clone();
+    device_picker.connect_selected_notify(move |row| {
+        let Some(device) = picker_ids.get(row.selected() as usize).cloned() else {
+            return;
+        };
+        let changed = {
+            let mut p = me.prefs.borrow_mut();
+            if p.alsa_device != device {
+                p.alsa_device = device.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            picker_entry.set_text(&device);
+            me.save();
+            let active = me.prefs.borrow().bit_perfect;
+            if active {
+                me.restart_current();
+            }
+        }
+    });
+
+    let me = app.clone();
+    alsa_device.connect_changed(move |row| {
+        let device = row.text().trim().to_string();
+        let changed = me.prefs.borrow().alsa_device != device;
+        if changed {
+            me.prefs.borrow_mut().alsa_device = device;
+            me.save();
+        }
+    });
+    let me = app.clone();
+    alsa_device.connect_apply(move |_| {
+        // Device changes only take effect on the next pipeline build.
+        me.restart_current();
+    });
+
+    let sink_row = sink.clone();
+    let picker_row = device_picker.clone();
+    let device_row = alsa_device.clone();
+    let analyzer_row = analyzer_enabled.clone();
+    let analyzer_style_row = analyzer.clone();
+    let me = app.clone();
+    bit_perfect.connect_active_notify(move |row| {
+        let enabled = row.is_active();
+        me.prefs.borrow_mut().bit_perfect = enabled;
+        sink_row.set_sensitive(!enabled);
+        sink_row.set_subtitle(if enabled {
+            "Ignored while bit-perfect output is enabled"
+        } else {
+            "Takes effect on the next station play"
+        });
+        picker_row.set_sensitive(enabled && has_detected);
+        device_row.set_sensitive(enabled);
+        analyzer_row.set_sensitive(!enabled);
+        let analyzer_active = {
+            let p = me.prefs.borrow();
+            p.analyzer_enabled && !p.bit_perfect
+        };
+        analyzer_style_row.set_sensitive(analyzer_active);
+        me.apply_audio_mode_ui();
+        me.save();
+        me.restart_current();
+    });
 
     let video = switch_row(
         "Disable Video Streams",

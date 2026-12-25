@@ -77,6 +77,8 @@ pub struct MprisState {
     pub status: &'static str,
     pub station: Option<String>,
     pub title: Option<String>,
+    /// Stream URL, for MPRIS bridges that direct-cast to another device.
+    pub url: Option<String>,
     /// Station logo (or the app icon) for desktop media controls.
     pub art_url: Option<String>,
     pub volume: f64,
@@ -92,6 +94,7 @@ impl Default for MprisState {
             status: "Stopped",
             station: None,
             title: None,
+            url: None,
             art_url: None,
             volume: 1.0,
             can_next: false,
@@ -204,6 +207,11 @@ impl Mpris {
         if let Some(art_url) = &state.art_url {
             dict.insert_value("mpris:artUrl", &art_url.to_variant());
         }
+        if let Some(url) = &state.url {
+            if !url.is_empty() {
+                dict.insert_value("xesam:url", &url.to_variant());
+            }
+        }
         if let Some(station) = &state.station {
             let title = state.title.clone().unwrap_or_else(|| station.clone());
             dict.insert_value("xesam:title", &title.to_variant());
@@ -310,5 +318,20 @@ mod tests {
             .lookup_value("mpris:artUrl", None)
             .and_then(|value| value.get::<String>());
         assert_eq!(art.as_deref(), Some("https://example.com/logo.png"));
+    }
+
+    #[test]
+    fn metadata_includes_stream_url() {
+        let state = MprisState {
+            station: Some("Radio".into()),
+            url: Some("https://example.com/stream".into()),
+            ..Default::default()
+        };
+        let metadata = Mpris::metadata(&state);
+        let dict = glib::VariantDict::new(Some(&metadata));
+        let url = dict
+            .lookup_value("xesam:url", None)
+            .and_then(|value| value.get::<String>());
+        assert_eq!(url.as_deref(), Some("https://example.com/stream"));
     }
 }

@@ -1,5 +1,6 @@
 //! Rust Radio — a GTK4 internet radio player for radio-browser.info.
 
+mod alsa;
 mod api;
 mod icons;
 mod model;

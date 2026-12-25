@@ -12,6 +12,7 @@ Built with [Rust](https://www.rust-lang.org/) · [GTK4](https://gtk.org/) · [li
 - **Playlist import** (M3U, M3U8, PLS — format detected from the content)
 - **Bitrate filtering** (Any / Low ≤160 / High ≥192 / FLAC) and A–Z / Z–A sorting
 - **Real spectrum analyzer** driven by the audio (four styles, can be disabled in Preferences)
+- **Optional bit-perfect ALSA output** to a direct `hw:` device (no resampling, software volume or analyzer)
 - **Media keys & desktop media controls** via MPRIS (GNOME, KDE, `playerctl`), including station artwork
 - **Keyboard shortcuts** — Space play/stop, Ctrl+←/→ previous/next, Ctrl+F search, Ctrl+D favourite, Alt+← back (Ctrl+? shows them all)
 - **Resilient networking** — automatic failover between radio-browser mirrors, retry on errors, auto-skip of dead stations and reconnect when a stream drops
@@ -27,11 +28,12 @@ Built with [Rust](https://www.rust-lang.org/) · [GTK4](https://gtk.org/) · [li
 - Rust (stable, 1.82 or newer)
 - GTK ≥ 4.10, libadwaita ≥ 1.5, GStreamer ≥ 1.20 with *gst-plugins-good*, and their development headers
   (Ubuntu 24.04+, Debian 13+, Fedora 40+)
+- *gstreamer1.0-plugins-base*, *gstreamer1.0-alsa* (for bit-perfect ALSA output)
 
 **Debian/Ubuntu:**
 ```bash
 sudo apt install rustc cargo libgtk-4-dev libadwaita-1-dev libgstreamer1.0-dev \
-    gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly
+    gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-alsa
 ```
 
 ### Build & test

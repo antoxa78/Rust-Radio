@@ -1,6 +1,6 @@
 [package]
 name = "rust-radio"
-version = "1.5.2"
+version = "1.5.3"
 edition = "2021"
 description = "A GTK4 internet radio player using radio-browser.info"
 authors = ["Rust Radio"]
@@ -24,7 +24,7 @@ assets = [
     ["assets/icon-256.png", "usr/share/icons/hicolor/256x256/apps/rust-radio.png", "644"],
     ["assets/icon-512.png", "usr/share/icons/hicolor/512x512/apps/rust-radio.png", "644"],
 ]
-depends = "$auto"
+depends = "$auto, gstreamer1.0-alsa"
 
 [dependencies]
 # UI Stack

@@ -14,6 +14,9 @@ fn default_bitrate_str() -> String {
 fn default_audio_sink() -> String {
     "autoaudiosink".to_string()
 }
+fn default_alsa_device() -> String {
+    "hw:0,0".to_string()
+}
 fn default_analyzer_type() -> String {
     "BlocksWithHold".to_string()
 }
@@ -46,6 +49,10 @@ pub struct SavedData {
     pub playlists: Vec<Station>,
     #[serde(default = "default_audio_sink")]
     pub audio_sink: String,
+    #[serde(default)]
+    pub bit_perfect: bool,
+    #[serde(default = "default_alsa_device")]
+    pub alsa_device: String,
     #[serde(default)]
     pub disable_video_streams: bool,
     #[serde(default)]
@@ -190,8 +197,22 @@ mod tests {
         assert!(data.hide_broken && data.auto_update && data.prefer_high_bitrate);
         assert!(data.analyzer_enabled);
         assert!(!data.allow_local_streams);
+        assert!(!data.bit_perfect);
         assert_eq!((data.window_width, data.window_height), (1280, 800));
         assert_eq!(SavedData::default().audio_sink, "autoaudiosink");
+        assert_eq!(SavedData::default().alsa_device, "hw:0,0");
+    }
+
+    #[test]
+    fn bit_perfect_settings_round_trip() {
+        let data: SavedData =
+            serde_json::from_str(r#"{"bit_perfect":true,"alsa_device":"hw:CARD=PCH,DEV=0"}"#)
+                .unwrap();
+        assert!(data.bit_perfect);
+        assert_eq!(data.alsa_device, "hw:CARD=PCH,DEV=0");
+        let json = serde_json::to_string(&data).unwrap();
+        assert!(json.contains(r#""bit_perfect":true"#));
+        assert!(json.contains(r#""alsa_device":"hw:CARD=PCH,DEV=0""#));
     }
 
     #[test]

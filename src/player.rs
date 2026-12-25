@@ -9,6 +9,8 @@ use gstreamer::prelude::*;
 use gtk::glib;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Linear frequency bands requested from the `spectrum` element; they are
@@ -35,6 +37,10 @@ pub enum PlayerEvent {
 
 pub struct PlayOptions {
     pub sink: String,
+    /// Bypass conversion, software volume and the analyzer, and output
+    /// directly to `alsa_device` (a direct ALSA `hw:` device).
+    pub bit_perfect: bool,
+    pub alsa_device: String,
     pub disable_video: bool,
     /// Pre-buffer before starting (adaptive to the bitrate) instead of
     /// starting as soon as possible.
@@ -52,6 +58,24 @@ struct Inner {
     pipeline: Option<gst::Element>,
     bus_guard: Option<gst::bus::BusWatchGuard>,
     safety_timeout: Option<glib::SourceId>,
+    bit_perfect: bool,
+}
+
+/// Validate an ALSA device for bit-perfect playback. Only direct hardware
+/// devices (`hw:...`) are accepted; `default`/`plughw`/sound-server routes can
+/// resample or mix.
+pub fn validate_alsa_device(device: &str) -> Result<&str, String> {
+    let device = device.trim();
+    if device.is_empty() {
+        return Err("bit-perfect output needs an ALSA device (e.g. hw:0,0)".to_string());
+    }
+    if !device.starts_with("hw:") {
+        return Err(format!(
+            "bit-perfect output requires a direct ALSA hardware device (hw:...), not \"{}\"",
+            device
+        ));
+    }
+    Ok(device)
 }
 
 fn make_spectrum() -> Option<gst::Element> {
@@ -69,6 +93,9 @@ pub struct Player {
     generation: Cell<u64>,
     started: Cell<bool>,
     on_event: RefCell<Option<EventCallback>>,
+    /// Drop/replace audio buffers with silence in bit-perfect mode when a
+    /// media bridge mutes the local output. Samples are untouched when false.
+    muted: Arc<AtomicBool>,
 }
 
 /// Lower bitrate streams get more pre-buffering.
@@ -105,7 +132,14 @@ impl Player {
             generation: Cell::new(0),
             started: Cell::new(false),
             on_event: RefCell::new(None),
+            muted: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Mute/unmute local bit-perfect output without touching the pipeline's
+    /// format or timing. Used by MPRIS bridges that cast the stream elsewhere.
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
     }
 
     pub fn connect_event<F: Fn(PlayerEvent) + 'static>(&self, f: F) {
@@ -124,6 +158,7 @@ impl Player {
         self.started.set(false);
         let mut inner = self.inner.borrow_mut();
         inner.bus_guard = None;
+        inner.bit_perfect = false;
         if let Some(id) = inner.safety_timeout.take() {
             id.remove();
         }
@@ -133,7 +168,11 @@ impl Player {
     }
 
     pub fn set_volume(&self, slider: f64) {
-        if let Some(pipeline) = &self.inner.borrow().pipeline {
+        let inner = self.inner.borrow();
+        if inner.bit_perfect {
+            return;
+        }
+        if let Some(pipeline) = &inner.pipeline {
             pipeline.set_property("volume", linear_volume(slider));
         }
     }
@@ -181,10 +220,42 @@ impl Player {
         self.stop();
         let generation = self.generation.get();
 
-        let audio_sink = gst::ElementFactory::make(&opts.sink)
-            .build()
-            .or_else(|_| gst::ElementFactory::make("autoaudiosink").build())
-            .map_err(|_| "no audio output available".to_string())?;
+        let bit_perfect = opts.bit_perfect;
+        let audio_sink = if bit_perfect {
+            let device = validate_alsa_device(&opts.alsa_device)?;
+            gst::ElementFactory::make("alsasink")
+                .property("device", device)
+                .build()
+                .map_err(|_| {
+                    "the GStreamer ALSA output plugin (alsasink) is not installed".to_string()
+                })?
+        } else {
+            gst::ElementFactory::make(&opts.sink)
+                .build()
+                .or_else(|_| gst::ElementFactory::make("autoaudiosink").build())
+                .map_err(|_| "no audio output available".to_string())?
+        };
+        if bit_perfect {
+            // Mute local output (e.g. while a DLNA bridge casts the stream)
+            // by replacing samples with digital silence right before the DAC.
+            // When unmuted, buffers pass through completely unmodified.
+            if let Some(pad) = audio_sink.static_pad("sink") {
+                let muted = self.muted.clone();
+                pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    if !muted.load(Ordering::Relaxed) {
+                        return gst::PadProbeReturn::Ok;
+                    }
+                    if let Some(buffer) = info.buffer_mut() {
+                        let buffer = buffer.make_mut();
+                        if let Ok(mut map) = buffer.map_writable() {
+                            map.as_mut().fill(0);
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    }
+                    gst::PadProbeReturn::Drop
+                });
+            }
+        }
         let buffer_duration = if opts.prebuffer {
             adaptive_buffer_ns(opts.bitrate_kbps)
         } else {
@@ -196,20 +267,27 @@ impl Player {
             .property("audio-sink", &audio_sink)
             .build()
             .map_err(|_| "GStreamer playbin is not available".to_string())?;
-        if opts.disable_video {
+        if bit_perfect {
+            // `native-audio` keeps playbin from inserting audioconvert /
+            // audioresample; omitting `soft-volume` keeps the software
+            // volume element out of the chain. Only audio is selected.
+            pipeline.set_property_from_str("flags", "audio+native-audio");
+        } else if opts.disable_video {
             if let Ok(fake) = gst::ElementFactory::make("fakesink").build() {
                 pipeline.set_property("video-sink", &fake);
             }
         }
         // Real analyzer data. The element is in gst-plugins-good; if it's
         // missing the analyzer simply stays flat. Skipped entirely when the
-        // user has turned the analyzer off.
-        if opts.spectrum {
+        // user has turned the analyzer off or bit-perfect output is active.
+        if opts.spectrum && !bit_perfect {
             if let Some(spectrum) = make_spectrum() {
                 pipeline.set_property("audio-filter", &spectrum);
             }
         }
-        pipeline.set_property("volume", linear_volume(opts.volume));
+        if !bit_perfect {
+            pipeline.set_property("volume", linear_volume(opts.volume));
+        }
 
         let bus = pipeline.bus().ok_or("pipeline has no bus")?;
         let weak: Weak<Player> = Rc::downgrade(self);
@@ -259,6 +337,7 @@ impl Player {
         inner.pipeline = Some(pipeline);
         inner.bus_guard = Some(guard);
         inner.safety_timeout = safety_timeout;
+        inner.bit_perfect = bit_perfect;
         Ok(())
     }
 
@@ -377,5 +456,18 @@ mod tests {
         assert_eq!(sanitize_volume(f64::NEG_INFINITY), 0.0);
         assert_eq!(sanitize_volume(2.0), 1.0);
         assert_eq!(sanitize_volume(0.5), 0.5);
+    }
+
+    #[test]
+    fn bit_perfect_device_must_be_direct_hardware() {
+        assert_eq!(validate_alsa_device("hw:0,0").unwrap(), "hw:0,0");
+        assert_eq!(
+            validate_alsa_device(" hw:CARD=PCH,DEV=0 ").unwrap(),
+            "hw:CARD=PCH,DEV=0"
+        );
+        assert!(validate_alsa_device("").is_err());
+        assert!(validate_alsa_device("default").is_err());
+        assert!(validate_alsa_device("plughw:0,0").is_err());
+        assert!(validate_alsa_device("pulse").is_err());
     }
 }

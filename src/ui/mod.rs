@@ -80,6 +80,8 @@ pub struct Prefs {
     pub analyzer_enabled: bool,
     pub custom_tags: Vec<String>,
     pub audio_sink: String,
+    pub bit_perfect: bool,
+    pub alsa_device: String,
     pub disable_video_streams: bool,
     pub disable_audio_buffer: bool,
     pub volume: f64,
@@ -163,6 +165,8 @@ pub struct App {
     play_gen: Cell<u64>,
     nav_abort: RefCell<Option<tokio::task::AbortHandle>>,
     decay_timer: RefCell<Option<glib::SourceId>>,
+    /// Local bit-perfect output muted via MPRIS (e.g. by a DLNA bridge).
+    local_muted: Cell<bool>,
     /// Last observed unmaximized window size, so saving does not reset it.
     last_size: Cell<(i32, i32)>,
 }
@@ -179,6 +183,8 @@ pub fn build(app: &adw::Application) {
         analyzer_enabled: saved.analyzer_enabled,
         custom_tags: saved.custom_tags.clone(),
         audio_sink: saved.audio_sink.clone(),
+        bit_perfect: saved.bit_perfect,
+        alsa_device: saved.alsa_device.clone(),
         disable_video_streams: saved.disable_video_streams,
         disable_audio_buffer: saved.disable_audio_buffer,
         volume: sanitize_volume(saved.volume),
@@ -234,6 +240,7 @@ pub fn build(app: &adw::Application) {
         play_gen: Cell::new(0),
         nav_abort: RefCell::new(None),
         decay_timer: RefCell::new(None),
+        local_muted: Cell::new(false),
         last_size: Cell::new(saved_size),
     });
     app_rc.init(app);
@@ -335,9 +342,7 @@ impl App {
     fn init(self: &Rc<Self>, app: &adw::Application) {
         let w = &self.w;
         w.analyzer.add_css_class("accent");
-        w.analyzer.set_visible(self.prefs.borrow().analyzer_enabled);
         w.volume_scale.set_value(self.prefs.borrow().volume);
-        self.update_volume_icon();
         if !self.st.borrow().last_sync.is_empty() {
             w.updated_label
                 .set_text(&format!("DB synced: {}", self.st.borrow().last_sync));
@@ -351,6 +356,7 @@ impl App {
         self.connect_actions(app);
         self.connect_window();
         self.start_mpris();
+        self.apply_audio_mode_ui();
         self.start_timers();
         self.rebuild_custom_tags();
 
@@ -393,6 +399,8 @@ impl App {
             last_sync_timestamp: st.last_sync.clone(),
             playlists: st.playlists.clone(),
             audio_sink: p.audio_sink.clone(),
+            bit_perfect: p.bit_perfect,
+            alsa_device: p.alsa_device.clone(),
             disable_video_streams: p.disable_video_streams,
             disable_audio_buffer: p.disable_audio_buffer,
             analyzer_type: p.analyzer_type.as_str().to_string(),
@@ -1658,8 +1666,72 @@ impl App {
         }
     }
 
+    fn analyzer_active(&self) -> bool {
+        let p = self.prefs.borrow();
+        p.analyzer_enabled && !p.bit_perfect
+    }
+
+    /// Reflect bit-perfect mode in the main window: hide the analyzer, lock
+    /// the software volume slider at 100%, and update MPRIS.
+    fn apply_audio_mode_ui(&self) {
+        let (bit_perfect, volume) = {
+            let p = self.prefs.borrow();
+            (p.bit_perfect, p.volume)
+        };
+        if !bit_perfect && self.local_muted.replace(false) {
+            self.player.set_muted(false);
+        }
+        let analyzer_active = self.analyzer_active();
+        self.w.analyzer.set_visible(analyzer_active);
+        if !analyzer_active {
+            self.stop_decay();
+        }
+        self.w.volume_scale.set_sensitive(!bit_perfect);
+        self.w
+            .volume_scale
+            .set_tooltip_text(bit_perfect.then_some(if self.local_muted.get() {
+                "Local output is muted by a media bridge; software volume is bypassed"
+            } else {
+                "Software volume is bypassed while bit-perfect output is enabled"
+            }));
+        // Setting the scale emits `value-changed`; when bit-perfect is on,
+        // `set_volume` ignores it so the saved software volume is preserved.
+        self.w
+            .volume_scale
+            .set_value(if bit_perfect { 1.0 } else { volume });
+        self.update_volume_icon();
+        if let Some(m) = self.mpris.borrow().as_ref() {
+            let mpris_volume = if bit_perfect {
+                if self.local_muted.get() {
+                    0.0
+                } else {
+                    1.0
+                }
+            } else {
+                volume
+            };
+            m.update(|s| s.volume = mpris_volume);
+        }
+    }
+
     fn set_volume(self: &Rc<Self>, volume: f64, from_mpris: bool) {
         let volume = sanitize_volume(volume);
+        if self.prefs.borrow().bit_perfect {
+            // MPRIS Volume=0 lets casters/bridges silence local playback
+            // while streaming elsewhere. Samples are not scaled: in
+            // bit-perfect mode all non-zero values still play at unity.
+            if from_mpris {
+                let muted = volume <= 0.0;
+                if self.local_muted.replace(muted) != muted {
+                    self.player.set_muted(muted);
+                }
+                self.update_volume_icon();
+                if let Some(m) = self.mpris.borrow().as_ref() {
+                    m.update(|s| s.volume = if muted { 0.0 } else { 1.0 });
+                }
+            }
+            return;
+        }
         self.prefs.borrow_mut().volume = volume;
         self.player.set_volume(volume);
         if from_mpris && (self.w.volume_scale.value() - volume).abs() > f64::EPSILON {
@@ -1672,7 +1744,18 @@ impl App {
     }
 
     fn update_volume_icon(&self) {
-        let v = self.prefs.borrow().volume;
+        let v = {
+            let p = self.prefs.borrow();
+            if p.bit_perfect {
+                if self.local_muted.get() {
+                    0.0
+                } else {
+                    1.0
+                }
+            } else {
+                p.volume
+            }
+        };
         let icon = if v <= 0.0 {
             "audio-volume-muted-symbolic"
         } else if v < 0.4 {
@@ -1765,11 +1848,13 @@ impl App {
             let p = self.prefs.borrow();
             PlayOptions {
                 sink: p.audio_sink.clone(),
+                bit_perfect: p.bit_perfect,
+                alsa_device: p.alsa_device.clone(),
                 disable_video: p.disable_video_streams,
                 prebuffer: !p.disable_audio_buffer,
                 bitrate_kbps: station.bitrate,
                 volume: p.volume,
-                spectrum: p.analyzer_enabled,
+                spectrum: p.analyzer_enabled && !p.bit_perfect,
             }
         };
         if let Err(err) = self.player.play(&station.url_resolved, &opts) {
@@ -1834,7 +1919,7 @@ impl App {
                 self.update_mpris();
             }
             PlayerEvent::Spectrum(magnitudes) => {
-                if !self.prefs.borrow().analyzer_enabled {
+                if !self.analyzer_active() {
                     return;
                 }
                 let rate = self.st.borrow().meta.sample_rate;
@@ -2012,6 +2097,11 @@ impl App {
             PlayStatus::Stopped => "Stopped",
         };
         let station = st.current.as_ref().map(|s| s.name.trim().to_string());
+        let url = st
+            .current
+            .as_ref()
+            .map(|s| s.url_resolved.clone())
+            .filter(|u| !u.is_empty());
         let favicon = st
             .current
             .as_ref()
@@ -2031,6 +2121,7 @@ impl App {
             s.status = status;
             s.station = station;
             s.title = title;
+            s.url = url;
             s.art_url = art_url;
             s.can_next = can_next;
             s.can_previous = can_previous;
@@ -2041,7 +2132,7 @@ impl App {
 
     // Analyzer fall-off when playback stops.
     fn start_decay(self: &Rc<Self>) {
-        if !self.prefs.borrow().analyzer_enabled || self.decay_timer.borrow().is_some() {
+        if !self.analyzer_active() || self.decay_timer.borrow().is_some() {
             return;
         }
         let me = self.clone();
