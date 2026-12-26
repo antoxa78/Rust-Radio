@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.5.5
+
+### Bug Fixes
+- **44.1 kHz streams now play with bit-perfect enabled**: when the selected ALSA device cannot accept a stream's native format (for example laptop speakers that only support 48 kHz), playback automatically falls back to the normal audio output with resampling and shows a notification instead of failing.
+- **Friendly names for detected ALSA playback devices**: Preferences → Audio shows detected devices in a dropdown menu with readable names (e.g. `HDA Analog (sof-hda-dsp)`) instead of cropped `hw:` strings. The raw device id is shown in a tooltip and in the ALSA Hardware Device field, and kernel `(*)` markers are removed from names.
+
 ## v1.5.3
 
 ### New Features

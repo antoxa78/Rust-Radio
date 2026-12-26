@@ -16,9 +16,18 @@ pub struct AlsaPlaybackDevice {
 }
 
 impl AlsaPlaybackDevice {
+    /// Friendly label for the preferences UI, without the raw `hw:` device id.
     pub fn label(&self) -> String {
-        format!("{} — {}", self.device, self.description)
+        self.description.clone()
     }
+}
+
+/// Normalize kernel-provided names: drop the `(*)` in-use marker and squeeze
+/// repeated whitespace.
+fn clean_name(name: &str) -> String {
+    let name = name.trim();
+    let name = name.strip_suffix("(*)").unwrap_or(name).trim_end();
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Return all playback PCM devices detected in `/proc/asound`.
@@ -49,14 +58,14 @@ fn parse_devices(cards_text: &str, pcm_text: &str) -> Vec<AlsaPlaybackDevice> {
         };
 
         let mut fields = rest.split(':');
-        let pcm_id = fields.next().unwrap_or("").trim();
-        let pcm_name = fields.next().unwrap_or("").trim();
+        let pcm_id = clean_name(fields.next().unwrap_or(""));
+        let pcm_name = clean_name(fields.next().unwrap_or(""));
         let has_playback = fields.any(|field| field.trim().starts_with("playback"));
         if !has_playback {
             continue;
         }
         let name = if pcm_name.is_empty() {
-            pcm_id
+            pcm_id.clone()
         } else {
             pcm_name
         };
@@ -110,8 +119,8 @@ fn parse_cards(text: &str) -> HashMap<u32, (String, String)> {
         let after = after.trim_start_matches(':').trim();
         let card_name = after
             .split_once(" - ")
-            .map(|(_, name)| name.trim())
-            .unwrap_or(after);
+            .map(|(_, name)| clean_name(name))
+            .unwrap_or_else(|| clean_name(after));
         cards.insert(index, (card_id.to_string(), card_name.to_string()));
     }
     cards
@@ -160,6 +169,38 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn strips_kernel_markers_and_uses_friendly_labels() {
+        let cards = "\
+ 1 [sofhdadsp      ]: sof-hda-dsp - sof-hda-dsp
+                      DellInc.-G55500-039Y47
+";
+        let pcm = "\
+01-00: HDA Analog (*) :  : playback 1 : capture 1
+01-03: HDMI1 (*) : HDMI 1 : playback 1
+01-31: HDA Analog Deep Buffer (*) :  : playback 1
+";
+        let devices = parse_devices(cards, pcm);
+        assert_eq!(
+            devices,
+            vec![
+                AlsaPlaybackDevice {
+                    device: "hw:CARD=sofhdadsp,DEV=0".to_string(),
+                    description: "HDA Analog (sof-hda-dsp)".to_string(),
+                },
+                AlsaPlaybackDevice {
+                    device: "hw:CARD=sofhdadsp,DEV=3".to_string(),
+                    description: "HDMI 1 (sof-hda-dsp)".to_string(),
+                },
+                AlsaPlaybackDevice {
+                    device: "hw:CARD=sofhdadsp,DEV=31".to_string(),
+                    description: "HDA Analog Deep Buffer (sof-hda-dsp)".to_string(),
+                },
+            ]
+        );
+        assert_eq!(devices[0].label(), "HDA Analog (sof-hda-dsp)");
     }
 
     #[test]

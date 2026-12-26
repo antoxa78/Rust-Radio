@@ -1926,6 +1926,12 @@ impl App {
                 self.analyzer.borrow_mut().push(&magnitudes, rate);
                 self.w.analyzer.queue_draw();
             }
+            PlayerEvent::BitPerfectFallback { device } => {
+                self.w.toast(&format!(
+                    "Bit-perfect output can't play this stream on {}; using normal audio output",
+                    device
+                ));
+            }
             PlayerEvent::Failed(message) => self.on_failure(message),
             PlayerEvent::Ended => self.on_failure("the stream ended".into()),
         }

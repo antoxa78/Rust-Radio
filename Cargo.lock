@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "rust-radio"
-version = "1.5.3"
+version = "1.5.5"
 dependencies = [
  "dns-lookup",
  "gstreamer",

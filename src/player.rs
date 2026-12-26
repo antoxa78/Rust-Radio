@@ -32,9 +32,15 @@ pub enum PlayerEvent {
     /// dB magnitude per linear band, `SPECTRUM_BANDS` entries.
     Spectrum(Vec<f32>),
     Failed(String),
+    /// Bit-perfect output could not accept the stream's format; playback
+    /// continues through the normal audio output (with conversion/resampling).
+    BitPerfectFallback {
+        device: String,
+    },
     Ended,
 }
 
+#[derive(Clone)]
 pub struct PlayOptions {
     pub sink: String,
     /// Bypass conversion, software volume and the analyzer, and output
@@ -59,6 +65,20 @@ struct Inner {
     bus_guard: Option<gst::bus::BusWatchGuard>,
     safety_timeout: Option<glib::SourceId>,
     bit_perfect: bool,
+    /// Original bit-perfect stream request, kept so an unsupported format
+    /// can be retried through the normal audio output.
+    fallback: Option<(String, PlayOptions)>,
+}
+
+/// True when a GStreamer error reports a caps/format negotiation failure,
+/// e.g. when a direct ALSA device cannot accept the stream's sample rate.
+fn is_negotiation_failure(message: &str, debug: &str) -> bool {
+    let combined = format!("{} {}", message, debug).to_ascii_lowercase();
+    combined.contains("not-negotiated")
+        || combined.contains("not negotiated")
+        || combined.contains("negotiation")
+        || combined.contains("could not negotiate")
+        || combined.contains("failed to negotiate")
 }
 
 /// Validate an ALSA device for bit-perfect playback. Only direct hardware
@@ -159,6 +179,7 @@ impl Player {
         let mut inner = self.inner.borrow_mut();
         inner.bus_guard = None;
         inner.bit_perfect = false;
+        inner.fallback = None;
         if let Some(id) = inner.safety_timeout.take() {
             id.remove();
         }
@@ -218,10 +239,18 @@ impl Player {
 
     pub fn play(self: &Rc<Self>, url: &str, opts: &PlayOptions) -> Result<(), String> {
         self.stop();
+        self.start_pipeline(url, opts, opts.bit_perfect)
+    }
+
+    fn start_pipeline(
+        self: &Rc<Self>,
+        url: &str,
+        opts: &PlayOptions,
+        use_bit_perfect: bool,
+    ) -> Result<(), String> {
         let generation = self.generation.get();
 
-        let bit_perfect = opts.bit_perfect;
-        let audio_sink = if bit_perfect {
+        let audio_sink = if use_bit_perfect {
             let device = validate_alsa_device(&opts.alsa_device)?;
             gst::ElementFactory::make("alsasink")
                 .property("device", device)
@@ -235,9 +264,9 @@ impl Player {
                 .or_else(|_| gst::ElementFactory::make("autoaudiosink").build())
                 .map_err(|_| "no audio output available".to_string())?
         };
-        if bit_perfect {
+        if opts.bit_perfect {
             // Mute local output (e.g. while a DLNA bridge casts the stream)
-            // by replacing samples with digital silence right before the DAC.
+            // by replacing samples with digital silence right before the sink.
             // When unmuted, buffers pass through completely unmodified.
             if let Some(pad) = audio_sink.static_pad("sink") {
                 let muted = self.muted.clone();
@@ -267,11 +296,16 @@ impl Player {
             .property("audio-sink", &audio_sink)
             .build()
             .map_err(|_| "GStreamer playbin is not available".to_string())?;
-        if bit_perfect {
+        if use_bit_perfect {
             // `native-audio` keeps playbin from inserting audioconvert /
             // audioresample; omitting `soft-volume` keeps the software
             // volume element out of the chain. Only audio is selected.
             pipeline.set_property_from_str("flags", "audio+native-audio");
+        } else if opts.bit_perfect {
+            // Fallback for a bit-perfect device that cannot accept the
+            // stream's native rate/format: allow conversion/resampling, but
+            // still keep video and the analyzer out of the chain.
+            pipeline.set_property_from_str("flags", "audio");
         } else if opts.disable_video {
             if let Ok(fake) = gst::ElementFactory::make("fakesink").build() {
                 pipeline.set_property("video-sink", &fake);
@@ -280,12 +314,12 @@ impl Player {
         // Real analyzer data. The element is in gst-plugins-good; if it's
         // missing the analyzer simply stays flat. Skipped entirely when the
         // user has turned the analyzer off or bit-perfect output is active.
-        if opts.spectrum && !bit_perfect {
+        if opts.spectrum && !opts.bit_perfect {
             if let Some(spectrum) = make_spectrum() {
                 pipeline.set_property("audio-filter", &spectrum);
             }
         }
-        if !bit_perfect {
+        if !opts.bit_perfect {
             pipeline.set_property("volume", linear_volume(opts.volume));
         }
 
@@ -337,8 +371,34 @@ impl Player {
         inner.pipeline = Some(pipeline);
         inner.bus_guard = Some(guard);
         inner.safety_timeout = safety_timeout;
-        inner.bit_perfect = bit_perfect;
+        inner.bit_perfect = opts.bit_perfect;
+        inner.fallback = use_bit_perfect.then(|| (url.to_string(), opts.clone()));
         Ok(())
+    }
+
+    /// Retry a bit-perfect stream through the normal audio output when the
+    /// hardware cannot accept its native format (e.g. 44.1 kHz on a 48 kHz-only
+    /// laptop speaker device). Scheduled from an idle callback so the failing
+    /// pipeline is not torn down from inside its own bus handler.
+    fn retry_with_normal_output(self: &Rc<Self>, generation: u64) {
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(player) = weak.upgrade() else {
+                return;
+            };
+            if player.generation.get() != generation {
+                return;
+            }
+            let Some((url, opts)) = player.inner.borrow_mut().fallback.take() else {
+                return;
+            };
+            let device = opts.alsa_device.clone();
+            player.stop();
+            player.emit(PlayerEvent::BitPerfectFallback { device });
+            if let Err(err) = player.start_pipeline(&url, &opts, false) {
+                player.emit(PlayerEvent::Failed(err));
+            }
+        });
     }
 
     fn handle_message(
@@ -414,9 +474,15 @@ impl Player {
             }
             MessageView::Error(err) => {
                 let text = err.error().to_string();
+                let debug = err.debug().unwrap_or_default();
                 #[cfg(debug_assertions)]
                 eprintln!("GStreamer error: {} ({:?})", text, err.debug());
-                self.finish(generation, PlayerEvent::Failed(text));
+                let can_fallback = self.inner.borrow().fallback.is_some();
+                if can_fallback && is_negotiation_failure(&text, debug.as_str()) {
+                    self.retry_with_normal_output(generation);
+                } else {
+                    self.finish(generation, PlayerEvent::Failed(text));
+                }
             }
             MessageView::Eos(_) => self.finish(generation, PlayerEvent::Ended),
             _ => {}
@@ -456,6 +522,20 @@ mod tests {
         assert_eq!(sanitize_volume(f64::NEG_INFINITY), 0.0);
         assert_eq!(sanitize_volume(2.0), 1.0);
         assert_eq!(sanitize_volume(0.5), 0.5);
+    }
+
+    #[test]
+    fn detects_format_negotiation_failure() {
+        assert!(is_negotiation_failure(
+            "Internal data stream error.",
+            "streaming stopped, reason not-negotiated (-4)"
+        ));
+        assert!(is_negotiation_failure("Could not negotiate format", ""));
+        assert!(!is_negotiation_failure(
+            "Could not open audio device for playback.",
+            "Device 'hw:0,0' is busy"
+        ));
+        assert!(!is_negotiation_failure("Resource not found.", ""));
     }
 
     #[test]

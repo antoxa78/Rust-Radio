@@ -192,10 +192,11 @@ pub fn show_preferences(app: &Rc<App>) {
             0,
             (
                 p.alsa_device.clone(),
-                format!("{} — current (not detected)", p.alsa_device),
+                "Current device (not detected)".to_string(),
             ),
         );
     }
+
     let labels: Vec<String> = if alsa_entries.is_empty() {
         vec!["No ALSA playback devices detected".to_string()]
     } else {
@@ -223,6 +224,9 @@ pub fn show_preferences(app: &Rc<App>) {
         .selected(selected_device)
         .sensitive(p.bit_perfect && has_detected)
         .build();
+    if let Some((id, _)) = alsa_entries.get(selected_device as usize) {
+        device_picker.set_tooltip_text(Some(id.as_str()));
+    }
     audio.add(&device_picker);
 
     let alsa_device = adw::EntryRow::builder()
@@ -244,6 +248,7 @@ pub fn show_preferences(app: &Rc<App>) {
         let Some(device) = picker_ids.get(row.selected() as usize).cloned() else {
             return;
         };
+        row.set_tooltip_text(Some(device.as_str()));
         let changed = {
             let mut p = me.prefs.borrow_mut();
             if p.alsa_device != device {
@@ -254,7 +259,7 @@ pub fn show_preferences(app: &Rc<App>) {
             }
         };
         if changed {
-            picker_entry.set_text(&device);
+            picker_entry.set_text(device.as_str());
             me.save();
             let active = me.prefs.borrow().bit_perfect;
             if active {
