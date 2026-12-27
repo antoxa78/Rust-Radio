@@ -1,5 +1,18 @@
 # Release Notes
 
+## v1.6.0
+
+### New Features
+- **Resume last played station**: Preferences → Stations now has a “Resume Last Played Station” switch. When enabled, Rust Radio automatically starts the last station that played successfully when the app launches. Existing installs default to off, and older saved data falls back to the most recent station.
+- **Clearer navigation and empty states**: the active sidebar section is highlighted, and Favourites, Recent and Playlists show helpful guidance when they are empty.
+
+### Performance
+- **Faster station list rendering**: rows are read from the live list instead of copying the entire station list before rendering, and favourite status uses a hash-set lookup instead of scanning every favourite for each row.
+- **Narrow-window polish**: the search field can now shrink to fit smaller windows while still expanding when space is available.
+
+### Under the Hood
+- New tests cover resume-station persistence and station identity matching for favourite indicators.
+
 ## v1.5.5
 
 ### Bug Fixes

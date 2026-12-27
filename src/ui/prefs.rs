@@ -93,6 +93,18 @@ pub fn show_preferences(app: &Rc<App>) {
     });
     stations.add(&auto);
 
+    let resume = switch_row(
+        "Resume Last Played Station",
+        Some("Automatically play the last station when Rust Radio starts"),
+        p.resume_last_station,
+    );
+    let me = app.clone();
+    resume.connect_active_notify(move |row| {
+        me.prefs.borrow_mut().resume_last_station = row.is_active();
+        me.save();
+    });
+    stations.add(&resume);
+
     let analyzer_enabled = switch_row(
         "Show Spectrum Analyzer",
         Some("Live audio visualization in the player bar (restarts the current stream)"),

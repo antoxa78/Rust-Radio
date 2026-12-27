@@ -47,6 +47,41 @@ enum FailureAction {
     GiveUp,
 }
 
+#[derive(Default)]
+struct StationLookup {
+    api_ids: HashSet<String>,
+    all_by_url_name: HashSet<(String, String)>,
+    imported_by_url_name: HashSet<(String, String)>,
+}
+
+impl StationLookup {
+    fn from_stations(stations: &[Station]) -> Self {
+        let mut lookup = Self::default();
+        for station in stations {
+            let url_name = (station.url_resolved.clone(), station.name.clone());
+            lookup.all_by_url_name.insert(url_name.clone());
+            if station.stationuuid.is_empty() {
+                lookup.imported_by_url_name.insert(url_name);
+            } else {
+                lookup.api_ids.insert(station.stationuuid.clone());
+            }
+        }
+        lookup
+    }
+
+    fn contains(&self, station: &Station) -> bool {
+        if station.stationuuid.is_empty() {
+            self.all_by_url_name
+                .contains(&(station.url_resolved.clone(), station.name.clone()))
+        } else {
+            self.api_ids.contains(&station.stationuuid)
+                || self
+                    .imported_by_url_name
+                    .contains(&(station.url_resolved.clone(), station.name.clone()))
+        }
+    }
+}
+
 /// Decide how to react to a playback failure. A station that has produced
 /// audio — or that already used one reconnect attempt, which proves it had
 /// played — gets its full reconnect budget. A station that never played is
@@ -75,6 +110,7 @@ pub struct Prefs {
     pub prefer_high_bitrate: bool,
     pub hide_broken: bool,
     pub auto_update: bool,
+    pub resume_last_station: bool,
     pub allow_local_streams: bool,
     pub analyzer_type: AnalyzerType,
     pub analyzer_enabled: bool,
@@ -138,6 +174,7 @@ struct State {
     last_sync: String,
     last_count: usize,
     total_fetched: usize,
+    last_station: Option<Station>,
     // Playback
     current: Option<Station>,
     /// Snapshot of the list playback was started from; Next/Previous and
@@ -178,6 +215,7 @@ pub fn build(app: &adw::Application) {
         prefer_high_bitrate: saved.prefer_high_bitrate,
         hide_broken: saved.hide_broken,
         auto_update: saved.auto_update,
+        resume_last_station: saved.resume_last_station,
         allow_local_streams: saved.allow_local_streams,
         analyzer_type: AnalyzerType::parse(&saved.analyzer_type),
         analyzer_enabled: saved.analyzer_enabled,
@@ -198,6 +236,10 @@ pub fn build(app: &adw::Application) {
         saved.window_maximized,
         prefs.bitrate,
     );
+    let last_station = saved
+        .last_station
+        .clone()
+        .or_else(|| saved.recent_stations.first().cloned());
     let state = State {
         view: View::Tags,
         history: Vec::new(),
@@ -217,6 +259,7 @@ pub fn build(app: &adw::Application) {
         last_sync: saved.last_sync_timestamp,
         last_count: saved.last_stations_loaded,
         total_fetched: saved.last_stations_loaded,
+        last_station,
         current: None,
         queue: Vec::new(),
         queue_pos: 0,
@@ -369,6 +412,21 @@ impl App {
             });
 
         self.navigate(View::Tags, false);
+        let resume = if self.prefs.borrow().resume_last_station {
+            self.st.borrow().last_station.clone()
+        } else {
+            None
+        };
+        if let Some(station) = resume {
+            {
+                let mut st = self.st.borrow_mut();
+                st.queue = vec![station.clone()];
+                st.queue_pos = 0;
+                st.auto_skips = 0;
+                st.reconnects = 0;
+            }
+            self.start(station);
+        }
         self.update_transport();
         self.w.window.present();
     }
@@ -410,6 +468,8 @@ impl App {
             prefer_high_bitrate: p.prefer_high_bitrate,
             hide_broken: p.hide_broken,
             auto_update: p.auto_update,
+            resume_last_station: p.resume_last_station,
+            last_station: st.last_station.clone(),
             allow_local_streams: p.allow_local_streams,
             window_width: width,
             window_height: height,
@@ -748,13 +808,45 @@ impl App {
     }
 
     fn update_toolbar(&self) {
-        let st = self.st.borrow();
-        self.w.back_btn.set_visible(!st.history.is_empty());
-        self.w.bitrate_area.set_visible(!st.view.is_category());
-        self.w.import_btn.set_visible(st.view == View::Playlists);
-        self.w
-            .clear_recents_btn
-            .set_visible(st.view == View::Recent);
+        let (view, has_history) = {
+            let st = self.st.borrow();
+            (st.view.clone(), !st.history.is_empty())
+        };
+        self.w.back_btn.set_visible(has_history);
+        self.w.bitrate_area.set_visible(!view.is_category());
+        self.w.import_btn.set_visible(view == View::Playlists);
+        self.w.clear_recents_btn.set_visible(view == View::Recent);
+
+        let active = match &view {
+            View::Tags => Some(&self.w.nav.tags),
+            View::Languages => Some(&self.w.nav.languages),
+            View::Countries => Some(&self.w.nav.countries),
+            View::Favorites => Some(&self.w.nav.favorites),
+            View::Recent => Some(&self.w.nav.recent),
+            View::Playlists => Some(&self.w.nav.playlists),
+            View::Stations(StationSource::Tag(_) | StationSource::CustomTag(_)) => {
+                Some(&self.w.nav.tags)
+            }
+            View::Stations(StationSource::Language(_)) => Some(&self.w.nav.languages),
+            View::Stations(StationSource::Country(_)) => Some(&self.w.nav.countries),
+            View::Stations(StationSource::TopVoted) => Some(&self.w.nav.top_voted),
+            View::Stations(StationSource::Search(_)) => None,
+        };
+        for button in [
+            &self.w.nav.tags,
+            &self.w.nav.top_voted,
+            &self.w.nav.languages,
+            &self.w.nav.countries,
+            &self.w.nav.favorites,
+            &self.w.nav.recent,
+            &self.w.nav.playlists,
+        ] {
+            if active.is_some_and(|selected| selected == button) {
+                button.add_css_class("current-view");
+            } else {
+                button.remove_css_class("current-view");
+            }
+        }
     }
 
     fn show_loading(&self, text: &str) {
@@ -1127,6 +1219,36 @@ impl App {
             st.has_more = false;
             st.categories.clear();
         }
+        if self.st.borrow().displayed.is_empty() {
+            self.render_gen.set(self.render_gen.get() + 1);
+            let (icon, title, subtitle) = match view {
+                View::Favorites => (
+                    "starred-symbolic",
+                    "No favourites yet",
+                    "Use the star beside a station to save it here.",
+                ),
+                View::Recent => (
+                    "document-open-recent-symbolic",
+                    "No recent stations",
+                    "Stations appear here after playback starts.",
+                ),
+                _ => (
+                    "view-list-symbolic",
+                    "No playlist stations",
+                    "Choose “Import Playlist…” to add stations.",
+                ),
+            };
+            self.w.clear_list();
+            let row = adw::ActionRow::builder()
+                .title(title)
+                .subtitle(subtitle)
+                .activatable(false)
+                .build();
+            row.add_prefix(&gtk::Image::from_icon_name(icon));
+            self.w.list_box.append(&row);
+            self.w.count_label.set_text(&self.count_text());
+            return;
+        }
         self.render_station_rows(0, keep_scroll);
     }
 
@@ -1148,12 +1270,12 @@ impl App {
     fn render_station_rows(self: &Rc<Self>, start: usize, keep_scroll: bool) {
         let gen = self.render_gen.get() + 1;
         self.render_gen.set(gen);
-        let rows: Rc<Vec<Station>> = Rc::new(self.st.borrow().displayed[start..].to_vec());
+        let row_count = self.st.borrow().displayed.len().saturating_sub(start);
         if start == 0 && !keep_scroll {
             self.w.clear_list();
             self.w.scrolled.vadjustment().set_value(0.0);
         }
-        let favorites: Rc<Vec<Station>> = Rc::new(self.st.borrow().favorites.clone());
+        let favorites = Rc::new(StationLookup::from_stations(&self.st.borrow().favorites));
         let next = Cell::new(0usize);
         let me = self.clone();
         glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
@@ -1173,15 +1295,23 @@ impl App {
                 RENDER_BATCH
             };
             for _ in 0..batch {
-                let i = next.get();
-                let Some(station) = rows.get(i) else {
+                let offset = next.get();
+                if offset >= row_count {
+                    me.finish_render(saved_scroll);
+                    return glib::ControlFlow::Break;
+                }
+                let station = {
+                    let st = me.st.borrow();
+                    st.displayed.get(start + offset).cloned()
+                };
+                let Some(station) = station else {
                     me.finish_render(saved_scroll);
                     return glib::ControlFlow::Break;
                 };
-                let is_fav = favorites.iter().any(|f| f.same_as(station));
-                let row = me.station_row(station, is_fav);
+                let is_fav = favorites.contains(&station);
+                let row = me.station_row(&station, is_fav);
                 me.w.list_box.append(&row);
-                next.set(i + 1);
+                next.set(offset + 1);
             }
             glib::ControlFlow::Continue
         });
@@ -1890,6 +2020,7 @@ impl App {
                 };
                 if let Some(station) = station {
                     // Only stations that actually played go into Recent.
+                    self.st.borrow_mut().last_station = Some(station.clone());
                     self.add_to_recent(&station);
                     api::count_click(&station.stationuuid);
                     self.save();
@@ -2201,6 +2332,31 @@ fn read_limited(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn station_lookup_preserves_station_identity_rules() {
+        let mut api_favorite =
+            Station::imported("Station".into(), "https://radio.example/live".into());
+        api_favorite.stationuuid = "api-1".into();
+        let lookup = StationLookup::from_stations(std::slice::from_ref(&api_favorite));
+
+        let mut same_api_station =
+            Station::imported("Renamed".into(), "https://other.example/live".into());
+        same_api_station.stationuuid = "api-1".into();
+        assert!(lookup.contains(&same_api_station));
+
+        let imported_copy =
+            Station::imported("Station".into(), "https://radio.example/live".into());
+        assert!(lookup.contains(&imported_copy));
+
+        let mut different_api_station =
+            Station::imported("Station".into(), "https://radio.example/live".into());
+        different_api_station.stationuuid = "api-2".into();
+        assert!(!lookup.contains(&different_api_station));
+
+        let imported_lookup = StationLookup::from_stations(std::slice::from_ref(&imported_copy));
+        assert!(imported_lookup.contains(&api_favorite));
+    }
 
     #[test]
     fn failed_reconnects_are_retried_before_skipping() {

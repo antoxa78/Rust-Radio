@@ -72,6 +72,10 @@ pub struct SavedData {
     #[serde(default = "default_true")]
     pub auto_update: bool,
     #[serde(default)]
+    pub resume_last_station: bool,
+    #[serde(default)]
+    pub last_station: Option<Station>,
+    #[serde(default)]
     pub allow_local_streams: bool,
     #[serde(default = "default_width")]
     pub window_width: i32,
@@ -197,10 +201,29 @@ mod tests {
         assert!(data.hide_broken && data.auto_update && data.prefer_high_bitrate);
         assert!(data.analyzer_enabled);
         assert!(!data.allow_local_streams);
+        assert!(!data.resume_last_station);
+        assert!(data.last_station.is_none());
         assert!(!data.bit_perfect);
         assert_eq!((data.window_width, data.window_height), (1280, 800));
         assert_eq!(SavedData::default().audio_sink, "autoaudiosink");
         assert_eq!(SavedData::default().alsa_device, "hw:0,0");
+    }
+
+    #[test]
+    fn resume_last_station_round_trips() {
+        let station = crate::model::Station::imported(
+            "Test".to_string(),
+            "https://example.com/stream".to_string(),
+        );
+        let data = SavedData {
+            resume_last_station: true,
+            last_station: Some(station.clone()),
+            ..SavedData::default()
+        };
+        let json = serde_json::to_string(&data).unwrap();
+        let restored: SavedData = serde_json::from_str(&json).unwrap();
+        assert!(restored.resume_last_station);
+        assert_eq!(restored.last_station, Some(station));
     }
 
     #[test]

@@ -18,6 +18,7 @@ Built with [Rust](https://www.rust-lang.org/) · [GTK4](https://gtk.org/) · [li
 - **Resilient networking** — automatic failover between radio-browser mirrors, retry on errors, auto-skip of dead stations and reconnect when a stream drops
 - **Instant lists** — station lists cached in memory and on disk, refreshed in the background
 - Auto-update of the open list (configurable, 6 h interval)
+- Optional **resume last played station** on launch (Preferences › Stations)
 - Backup / restore of favourites, playlists and tags
 - Optional playback of streams on your **local network** (Preferences › Audio)
 

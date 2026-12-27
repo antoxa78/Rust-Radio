@@ -64,7 +64,7 @@ fn nav_button(icon: &str, text: &str) -> Button {
     hbox.append(&Label::new(Some(text)));
     Button::builder()
         .child(&hbox)
-        .css_classes(css(&["flat"]))
+        .css_classes(css(&["flat", "nav-item"]))
         .hexpand(true)
         .margin_top(2)
         .margin_bottom(2)
@@ -109,8 +109,16 @@ impl Widgets {
         bitrate: BitrateFilter,
     ) -> Self {
         let provider = gtk::CssProvider::new();
-        provider
-            .load_from_data("list row:selected { background-color: alpha(currentColor, 0.12); }");
+        provider.load_from_data(
+            "list row:selected { background-color: alpha(currentColor, 0.12); }\n\
+             button.nav-item.current-view { \
+               color: @accent_color; \
+               background-color: alpha(@accent_bg_color, 0.16); \
+             }\n\
+             button.nav-item.current-view:hover { \
+               background-color: alpha(@accent_bg_color, 0.24); \
+             }",
+        );
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::style_context_add_provider_for_display(
                 &display,
@@ -191,7 +199,8 @@ impl Widgets {
             .build();
         let search_entry = gtk::SearchEntry::builder()
             .placeholder_text("Search stations…")
-            .width_request(300)
+            .width_request(180)
+            .hexpand(true)
             .tooltip_text("Search global radio stations (Ctrl+F)")
             .build();
         let (sort_btn, sort_label) = small_button("view-sort-ascending-symbolic", "A–Z");
