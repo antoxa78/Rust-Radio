@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.6.1
+
+### Bug Fixes
+- **Country browsing uses the current radio-browser API**: country categories now query stations by ISO 3166-1 country code, since radio-browser deprecated the country name filter. The old country-name query remains as a fallback when no code is available.
+- Added `at1.api.radio-browser.info` to the fallback radio-browser mirror list.
+
 ## v1.6.0
 
 ### New Features

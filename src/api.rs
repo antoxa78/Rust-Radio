@@ -19,9 +19,10 @@ pub const STATION_PAGE_SIZE: usize = 50;
 pub const MAX_STATION_LIMIT: usize = 5_000;
 pub const MAX_CATEGORIES: usize = 100;
 const MAX_API_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const FALLBACK_HOSTS: [&str; 3] = [
+const FALLBACK_HOSTS: [&str; 4] = [
     "de1.api.radio-browser.info",
     "fi1.api.radio-browser.info",
+    "at1.api.radio-browser.info",
     "de2.api.radio-browser.info",
 ];
 
@@ -304,9 +305,17 @@ pub fn station_search_path(source: &StationSource, opts: &StationQueryOptions) -
             params.push(format!("tag={}", enc(t)))
         }
         StationSource::Language(l) => params.push(format!("language={}", enc(l))),
-        StationSource::Country(c) => {
-            params.push(format!("country={}", enc(c)));
-            params.push("countryExact=true".into());
+        // radio-browser deprecates the country name field in favour of the
+        // ISO 3166-1 alpha-2 country code. Keep the name query as a fallback
+        // for categories that did not carry a code.
+        StationSource::Country { name, code } => {
+            let code = code.trim().to_ascii_uppercase();
+            if code.is_empty() {
+                params.push(format!("country={}", enc(name)));
+                params.push("countryExact=true".into());
+            } else {
+                params.push(format!("countrycode={}", enc(&code)));
+            }
         }
         StationSource::Search(q) => params.push(format!("name={}", enc(q))),
         StationSource::TopVoted => {}
@@ -465,7 +474,21 @@ mod tests {
         assert_eq!(p, "/json/stations/search?tag=rock%20%26%20roll&bitrateMin=192&order=bitrate&reverse=true&hidebroken=true");
         assert!(!p.contains("lastcheckok"));
         let p = station_search_path(
-            &StationSource::Country("Niger".into()),
+            &StationSource::Country {
+                name: "Niger".into(),
+                code: "ne".into(),
+            },
+            &opts(BitrateFilter::Any, false, false),
+        );
+        assert_eq!(
+            p,
+            "/json/stations/search?countrycode=NE&order=clickcount&reverse=true"
+        );
+        let p = station_search_path(
+            &StationSource::Country {
+                name: "Niger".into(),
+                code: String::new(),
+            },
             &opts(BitrateFilter::Any, false, false),
         );
         assert_eq!(

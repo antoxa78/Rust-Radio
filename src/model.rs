@@ -10,6 +10,7 @@ pub struct Station {
     #[serde(default)]
     pub favicon: String,
     pub tags: String,
+    /// Full country name. Deprecated by radio-browser — use `countrycode`.
     pub country: String,
     #[serde(default)]
     pub countrycode: String,
@@ -193,7 +194,7 @@ impl BitrateFilter {
 pub enum StationSource {
     Tag(String),
     Language(String),
-    Country(String),
+    Country { name: String, code: String },
     CustomTag(String),
     TopVoted,
     Search(String),
@@ -204,7 +205,14 @@ impl StationSource {
         match self {
             StationSource::Tag(t) => format!("Now browsing: {}", t),
             StationSource::Language(l) => format!("Language: {}", l),
-            StationSource::Country(c) => format!("Country: {}", c),
+            StationSource::Country { name, code } => {
+                let label = if name.trim().is_empty() {
+                    code.trim()
+                } else {
+                    name.trim()
+                };
+                format!("Country: {}", label)
+            }
             StationSource::CustomTag(t) => format!("Custom Tags › {}", t),
             StationSource::TopVoted => "Top Voted".to_string(),
             StationSource::Search(q) => format!("Search: {}", q),

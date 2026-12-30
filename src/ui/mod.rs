@@ -547,14 +547,16 @@ impl App {
             };
             let view = me.st.borrow().view.clone();
             if view.is_category() {
-                let Some(name) = me.st.borrow().categories.get(index).map(|c| c.name.clone())
-                else {
+                let Some(item) = me.st.borrow().categories.get(index).cloned() else {
                     return;
                 };
                 let source = match view {
-                    View::Tags => StationSource::Tag(name),
-                    View::Languages => StationSource::Language(name),
-                    _ => StationSource::Country(name),
+                    View::Tags => StationSource::Tag(item.name),
+                    View::Languages => StationSource::Language(item.name),
+                    _ => StationSource::Country {
+                        name: item.name,
+                        code: item.countrycode,
+                    },
                 };
                 me.navigate(View::Stations(source), true);
             } else if index < me.st.borrow().displayed.len() {
@@ -828,7 +830,7 @@ impl App {
                 Some(&self.w.nav.tags)
             }
             View::Stations(StationSource::Language(_)) => Some(&self.w.nav.languages),
-            View::Stations(StationSource::Country(_)) => Some(&self.w.nav.countries),
+            View::Stations(StationSource::Country { .. }) => Some(&self.w.nav.countries),
             View::Stations(StationSource::TopVoted) => Some(&self.w.nav.top_voted),
             View::Stations(StationSource::Search(_)) => None,
         };
